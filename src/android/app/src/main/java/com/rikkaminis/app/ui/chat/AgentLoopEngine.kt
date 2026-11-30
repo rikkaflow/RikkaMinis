@@ -34,6 +34,7 @@ import com.rikkaminis.app.conversation.preflightContextBudget
 import com.rikkaminis.app.provider.LLMProvider
 import com.rikkaminis.app.sandbox.offload.TranscriptCommit
 import com.rikkaminis.app.sandbox.offload.TranscriptCommitHandle
+import com.rikkaminis.app.sandbox.toolOutputForStorage
 import com.rikkaminis.app.tools.AgentTraceRecorder
 import android.os.SystemClock
 import android.util.Log
@@ -2539,6 +2540,7 @@ internal class AgentLoopEngine(
                                 ChatStreamErrorPolicy.decideStreamFailure(
                                     hasChunks = it.hadChunks,
                                     kind = (it as? com.rikkaminis.app.sandbox.offload.ModelStreamErrorException)?.kind,
+                                    localNotAccepted = it is com.rikkaminis.app.sandbox.offload.ModelServiceNotAcceptedException,
                                 )
                             }
                     val streamErrorAutoRetry = streamFailure?.isTransient == true
@@ -2734,10 +2736,11 @@ internal class AgentLoopEngine(
                     //    back after exhaustion — exactly how a NetworkError
                     //    flows through this catch block.
                     val shouldFallback =
+                        actual !is com.rikkaminis.app.sandbox.offload.ModelServiceNotAcceptedException && (
                         streamErrorFallbackNow ||
                         streamErrorAutoRetry ||
                         (actual as? com.rikkaminis.app.data.model.LLMError)?.isFallbackable == true ||
-                        fallbackStrategy == com.rikkaminis.app.data.model.FallbackStrategy.always
+                        fallbackStrategy == com.rikkaminis.app.data.model.FallbackStrategy.always)
                     // T7-A: 观察 —— provider 尝试失败需 fallback（T5 ProviderAttemptFinished(FALLBACK_FAILURE)）
                     if (shouldFallback) {
                         traceObserver.t7State(ChatAgentTraceObserver.t7PhaseSchema(AgentRunPhase.CALLING_MODEL), ChatAgentTraceObserver.t7PhaseSchema(AgentRunPhase.FALLING_BACK), "ProviderAttemptFinished(FALLBACK_FAILURE)")
@@ -4911,7 +4914,19 @@ internal class AgentLoopEngine(
                     } else {
                         result.output
                     }
-                    val finalContent = if (existingContent.length > resultContent.length) existingContent else resultContent
+                    // [stdout-spike-1130] The "longer wins" rule is unchanged, but a
+                    // shell block is display content and must never persist an
+                    // unbounded row: one 300,021-character row was laid out by
+                    // StaticLayout and grew native RSS by 2.4 GB. Non-shell tools
+                    // keep their previous selection untouched. The model-facing
+                    // result (outputForLLM below) is a separate string.
+                    val finalContent = if (name == "shell_execute") {
+                        toolOutputForStorage(existingContent, resultContent)
+                    } else if (existingContent.length > resultContent.length) {
+                        existingContent
+                    } else {
+                        resultContent
+                    }
                     val finalStatus = when {
                         result.success -> ToolBlockStatus.SUCCESS
                         result.timedOut -> ToolBlockStatus.TIMEOUT
