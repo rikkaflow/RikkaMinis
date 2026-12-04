@@ -3,26 +3,29 @@ package com.rikkaminis.app.ui.settings
 import androidx.activity.compose.BackHandler
 
 import com.rikkaminis.app.R
+import com.rikkaminis.app.ui.components.MinisMenu
 import com.rikkaminis.app.ui.components.MinisTextButton
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -152,6 +155,16 @@ fun MemoryManagementScreen(
                 showDivider = false,
             )
         }
+
+        // [maintenance-ux-1203] Automatic maintenance sits BETWEEN the global
+        // toggle and the file list: it is a setting about the whole memory
+        // system (like the toggle), not a property of one file. It used to live
+        // below the list, where a 20-row file table pushed the consent switch
+        // off screen — the user had to scroll past their own logs to find the
+        // one switch that decides whether those logs leave the device.
+        MemoryMaintenanceSection(memoryRepository = memoryRepository)
+
+        Spacer(modifier = Modifier.height(16.dp))
 
         if (files.isEmpty()) {
             Column(
@@ -317,27 +330,58 @@ private fun MemoryFileRow(
                 )
             }
         }
-        Icon(
-            Icons.AutoMirrored.Filled.KeyboardArrowRight,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-            modifier = Modifier.size(20.dp),
-        )
+        // [gpt62-memory-1204 / ADD-memory-ui] No `>` here any more: the row
+        // opens a file, it does not navigate to a child screen, and with an
+        // action control on the same edge a chevron read as "> ⋮" — two
+        // trailing marks, one of them lying. The affordance for "this opens"
+        // is the row's own tap plus the file name; the trailing slot belongs to
+        // the actions menu alone.
+        //
         // [deep-audit-1023 ISSUE-07] `onDelete` was a parameter this row never
-        // consumed: the caller at MemoryFileRow(...) builds a real callback for
-        // every non-global, non-SOUL file and the screen has a full delete
-        // confirmation AlertDialog, but nothing rendered a handle for it — the
-        // daily-log delete feature was 100% unreachable. `null` still means
-        // "not deletable" (GLOBAL.md / SOUL.md), so the data-layer and UI-layer
-        // protections keep their exact shape: no button at all is rendered.
+        // consumed: the caller builds a real callback for every non-global,
+        // non-SOUL file and the screen has a full delete confirmation dialog,
+        // but nothing rendered a handle for it — the daily-log delete feature
+        // was 100% unreachable. `null` still means "not deletable"
+        // (GLOBAL.md / SOUL.md), so the data-layer and UI-layer protections
+        // keep their exact shape: NO menu is rendered at all, not an empty one.
+        //
+        // [gpt62-memory-1204] The handle is now the SAME affordance as the
+        // model-member rows (MoreVert + MinisMenu + one destructive
+        // DropdownMenuItem), not a bare trash icon: a destructive action
+        // directly under the finger, one slip from opening the file, is the
+        // pattern the rest of this app already replaced.
         if (onDelete != null) {
-            IconButton(onClick = onDelete) {
-                Icon(
-                    Icons.Filled.Delete,
-                    contentDescription = stringResource(R.string.common_delete),
-                    tint = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.size(20.dp),
-                )
+            var showMenu by remember(file.name) { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { showMenu = true }) {
+                    Icon(
+                        Icons.Default.MoreVert,
+                        contentDescription = stringResource(R.string.memory_file_more_options),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                MinisMenu(
+                    expanded = showMenu,
+                    onDismissRequest = { showMenu = false },
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                stringResource(R.string.common_delete),
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        },
+                        onClick = {
+                            // Close FIRST, then hand off to the existing
+                            // confirmation flow: the dialog must not open on
+                            // top of a still-expanded menu, and cancelling the
+                            // dialog must leave nothing behind.
+                            showMenu = false
+                            onDelete()
+                        },
+                    )
+                }
             }
         }
     }
@@ -569,6 +613,360 @@ fun MemoryFileEditScreen(
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
+        }
+    }
+}
+
+// ── [memory-maintenance-batch-1203] Automatic maintenance section ─────────
+
+/**
+ * Consent, model choice and status for the automatic daily-log maintenance
+ * loop.
+ *
+ * Three deliberate shapes:
+ *
+ *  - the AI switch is the CONSENT, so it is off by default and its subtitle
+ *    says what turning it on means (memory content leaves the device for the
+ *    selected provider);
+ *  - the model row never offers "follow the session": a user who has not
+ *    picked a maintenance model gets `Not selected`, and the loop reports
+ *    `waiting-model` instead of quietly borrowing the chat or compaction model;
+ *  - the status row is read from the loop's own state file, so "why is it not
+ *    doing anything" has an answer on screen (accumulating / waiting for a
+ *    model / backing off / budget spent) rather than only in logcat.
+ */
+@Composable
+private fun MemoryMaintenanceSection(memoryRepository: MemoryRepository) {
+    val context = LocalContext.current
+    val app = context.applicationContext as? com.rikkaminis.app.MinisApp
+
+    var aiEnabled by remember {
+        mutableStateOf(com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.memoryMaintenanceAiEnabled())
+    }
+    var primaryId by remember {
+        mutableStateOf(com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.memoryMaintenancePrimaryEntryId())
+    }
+    var showPicker by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<com.rikkaminis.app.workspace.MemoryMaintenanceModel.State?>(null) }
+
+    // Re-read when someone else writes these keys (minis-config set, a backup
+    // restore). The listener is bound to a name and registered inside the
+    // effect, the same shape ModelGroupsScreen uses — SharedPreferencesImpl
+    // holds listeners weakly, so an inline lambda would be collected and the
+    // row would keep rendering the value captured at open time.
+    DisposableEffect(context) {
+        val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null ||
+                key == com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.KEY_MEMORY_MAINT_AI_ENABLED ||
+                key == com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.KEY_MEMORY_MAINT_PRIMARY_ENTRY_ID
+            ) {
+                // Prime first, then read: the getters return @Volatile caches
+                // and listener order between this screen and the prefs object's
+                // own self-sync listener is unspecified.
+                com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.prime(context.applicationContext)
+                aiEnabled = com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.memoryMaintenanceAiEnabled()
+                primaryId = com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.memoryMaintenancePrimaryEntryId()
+            }
+        }
+        val prefs = context.applicationContext.getSharedPreferences(
+            com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.PREFS,
+            android.content.Context.MODE_PRIVATE,
+        )
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
+
+    // Choices come from the live provider config so a model added or removed in
+    // this session is reflected; the loop resolves ids against the same list.
+    val choices = remember(app) {
+        val config = app?.providerRepository?.config?.value
+        config?.modelEntries?.mapNotNull { entry ->
+            val inst = config.instances.firstOrNull { it.id == entry.providerInstanceId }
+                ?: return@mapNotNull null
+            MaintenanceModelChoice(
+                entryId = entry.id,
+                displayName = entry.model.displayName,
+                providerLabel = inst.label.ifEmpty { entry.model.provider },
+            )
+        }.orEmpty()
+    }
+
+    // Status is file-backed; read it off the composition thread and refresh on
+    // entry (the screen is short-lived, so one read is enough).
+    LaunchedEffect(memoryRepository, aiEnabled) {
+        status = withContext(Dispatchers.IO) {
+            val dir = memoryRepository.memoryDirectory()
+            val file = com.rikkaminis.app.workspace.MemoryMaintenanceHost.stateFile(dir)
+            runCatching {
+                com.rikkaminis.app.workspace.MemoryMaintenanceStore
+                    .decode(file.readText()).state
+            }.getOrNull()
+        }
+    }
+
+    val known = choices.map { it.entryId }.toSet()
+    val primaryChoice = choices.firstOrNull { it.entryId == primaryId }
+
+    // [maintenance-ux-1203] One-tap default: the model the user is already
+    // chatting with. Most users have exactly one configured provider, so this
+    // turns "pick a maintenance model" into one tap instead of a scroll through
+    // a list. It is only a SUGGESTION inside the dialog — the choice is still
+    // stored explicitly, because the consent model requires the user to name
+    // the destination.
+    val suggested = remember(app) {
+        val repo = app?.providerRepository
+        if (repo == null) {
+            null
+        } else {
+            repo.lastUsedVisibleEntry()?.let { entry ->
+                val label = repo.config.value.instances
+                    .firstOrNull { it.id == entry.providerInstanceId }
+                    ?.label?.ifEmpty { entry.model.provider }
+                    ?: entry.model.provider
+                MaintenanceModelChoice(
+                    entryId = entry.id,
+                    displayName = entry.model.displayName,
+                    providerLabel = label,
+                )
+            }
+        }
+    }
+
+    SettingsSection(
+        header = stringResource(R.string.memory_maint_header),
+        footer = stringResource(R.string.memory_maint_footer),
+    ) {
+        SettingsSwitchRow(
+            title = stringResource(R.string.memory_maint_ai_title),
+            subtitle = stringResource(R.string.memory_maint_ai_subtitle),
+            checked = aiEnabled,
+            onCheckedChange = { on ->
+                aiEnabled = on
+                com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.save(
+                    context, memoryMaintenanceAiEnabled = on,
+                )
+            },
+        )
+        SettingsValueRow(
+            title = stringResource(R.string.memory_maint_primary_title),
+            value = when {
+                primaryId.isBlank() -> stringResource(R.string.memory_maint_primary_none)
+                primaryChoice != null -> primaryChoice.displayName
+                else -> stringResource(R.string.memory_maint_primary_missing, primaryId.take(8))
+            },
+            subtitle = stringResource(R.string.memory_maint_primary_subtitle),
+            onClick = { showPicker = true },
+            showDivider = status != null,
+            // [gpt62-memory-1204 / ADD-memory-ui] This row opens a DIALOG; it
+            // does not navigate to a child screen. The chevron said otherwise
+            // and promised a page that does not exist. Row tap and the shown
+            // value are untouched.
+            showChevron = false,
+        )
+        // [maintenance-ux-1203] The fallback row is gone on purpose.
+        //
+        // The old UI put primary and fallbacks in ONE list where a tap meant
+        // "primary", a long-press meant "toggle fallback", and a `+` icon
+        // appeared on some rows only — three gestures, no labels, and the
+        // dialog closed on the primary pick so adding a fallback needed a
+        // second trip. Users reported it as unusable, and the payoff is small:
+        // a transferable failure already retries the same batch after backoff,
+        // so a fallback model only saves one wait.
+        //
+        // The stored fallback ids are deliberately NOT cleared — a user who
+        // configured them keeps that behaviour, and the runner still walks
+        // them. Only the editing surface is gone.
+        status?.let { st ->
+            SettingsValueRow(
+                title = stringResource(R.string.memory_maint_status_title),
+                value = maintenanceStatusLabel(st),
+                onClick = null,
+                showDivider = false,
+            )
+        }
+    }
+
+    if (showPicker) {
+        MaintenanceModelPickerDialog(
+            primaryId = primaryId,
+            choices = choices,
+            suggested = suggested?.takeIf { it.entryId != primaryId },
+            stalePrimary = primaryId.isNotBlank() && primaryId !in known,
+            onDismiss = { showPicker = false },
+            onPickPrimary = { id ->
+                primaryId = id
+                com.rikkaminis.app.data.AgentRuntimeLimitsPrefs.save(
+                    context, memoryMaintenancePrimaryEntryId = id,
+                )
+                showPicker = false
+            },
+        )
+    }
+}
+
+/** One pickable model entry for the maintenance picker. */
+internal data class MaintenanceModelChoice(
+    val entryId: String,
+    val displayName: String,
+    val providerLabel: String,
+)
+
+/** Status text for one loop state — every state is visible, none is silent. */
+@Composable
+private fun maintenanceStatusLabel(state: com.rikkaminis.app.workspace.MemoryMaintenanceModel.State): String =
+    when (state.lastStatus) {
+        // The rule count is not persisted (the file owns the text), so the row
+        // reports the fact without inventing a number.
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_PUBLISHED ->
+            stringResource(R.string.memory_maint_status_published_plain)
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_ACCUMULATING ->
+            stringResource(R.string.memory_maint_status_accumulating, state.lastError.ifBlank { "—" })
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_RUNNING ->
+            stringResource(R.string.memory_maint_status_running)
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_WAITING_MODEL ->
+            stringResource(R.string.memory_maint_status_waiting)
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_DISABLED ->
+            stringResource(R.string.memory_maint_status_disabled)
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_BACKOFF ->
+            stringResource(R.string.memory_maint_status_backoff, state.lastError.ifBlank { "—" })
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_BUDGET ->
+            stringResource(R.string.memory_maint_status_budget)
+        com.rikkaminis.app.workspace.MemoryMaintenanceModel.STATUS_FAILED ->
+            stringResource(R.string.memory_maint_status_failed, state.lastError.ifBlank { "—" })
+        else -> stringResource(R.string.memory_maint_status_never)
+    }
+
+/**
+ * Picker for the maintenance primary + fallbacks.
+ *
+ * Primary is a single choice with an explicit "do not maintain automatically"
+ * row (which clears the id rather than picking some default).
+ *
+ * [maintenance-ux-1203] One list, one gesture: tap = choose. The previous
+ * version overloaded a row with tap (primary) / long-press (fallback) / a `+`
+ * icon that appeared on some rows only, and it closed on the primary pick so
+ * adding a fallback needed a second trip. Fallback editing is gone (the stored
+ * ids still apply); what replaced it is a one-tap suggestion at the top — the
+ * model the user is already chatting with — so the common case is one tap.
+ */
+@Composable
+private fun MaintenanceModelPickerDialog(
+    primaryId: String,
+    choices: List<MaintenanceModelChoice>,
+    suggested: MaintenanceModelChoice?,
+    stalePrimary: Boolean,
+    onDismiss: () -> Unit,
+    onPickPrimary: (String) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = if (query.isBlank()) {
+        choices
+    } else {
+        choices.filter {
+            it.displayName.contains(query, ignoreCase = true) ||
+                it.providerLabel.contains(query, ignoreCase = true)
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.memory_maint_dialog_title)) },
+        text = {
+            Column {
+                androidx.compose.material3.OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    placeholder = { Text(stringResource(R.string.memory_maint_dialog_search)) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                androidx.compose.foundation.lazy.LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                ) {
+                    if (suggested != null && query.isBlank()) {
+                        item(key = "suggested") {
+                            PickerRow(
+                                title = stringResource(
+                                    R.string.memory_maint_dialog_use_chat_model,
+                                    suggested.displayName,
+                                ),
+                                subtitle = suggested.providerLabel,
+                                trailing = "",
+                                onClick = { onPickPrimary(suggested.entryId) },
+                            )
+                        }
+                    }
+                    item(key = "clear") {
+                        PickerRow(
+                            title = stringResource(R.string.memory_maint_dialog_clear),
+                            subtitle = stringResource(R.string.memory_maint_dialog_clear_subtitle),
+                            trailing = if (primaryId.isBlank()) "✓" else "",
+                            onClick = { onPickPrimary("") },
+                        )
+                    }
+                    if (stalePrimary) {
+                        item(key = "stale") {
+                            PickerRow(
+                                title = stringResource(R.string.memory_maint_primary_missing, primaryId.take(8)),
+                                subtitle = null,
+                                trailing = "✓",
+                                onClick = { onPickPrimary(primaryId) },
+                            )
+                        }
+                    }
+                    items(filtered.size) { index ->
+                        val choice = filtered[index]
+                        PickerRow(
+                            title = choice.displayName,
+                            subtitle = choice.providerLabel,
+                            trailing = if (choice.entryId == primaryId) "✓" else "",
+                            onClick = { onPickPrimary(choice.entryId) },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
+        },
+    )
+}
+
+/**
+ * One row of the maintenance picker.
+ *
+ * Single tap = choose this model. That is the whole interaction: the previous
+ * version overloaded the same row with a tap (primary), a long-press (toggle
+ * fallback) and a `+` icon that only appeared on some rows, so a user could not
+ * tell what a tap would do until they tried it.
+ */
+@Composable
+private fun PickerRow(
+    title: String,
+    subtitle: String?,
+    trailing: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            if (subtitle != null) {
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        if (trailing.isNotEmpty()) {
+            Text(trailing, style = MaterialTheme.typography.bodyLarge)
         }
     }
 }

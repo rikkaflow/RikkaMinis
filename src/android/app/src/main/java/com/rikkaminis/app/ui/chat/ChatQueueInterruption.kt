@@ -133,6 +133,214 @@ internal suspend fun ChatViewModel.truncateBeforeEdit(messageId: String) {
 }
 
 
+/**
+ * [T-android-delete-user-message] Remove ONE user turn — the user's message
+ * plus every assistant row that answers it — and leave the rest of the
+ * conversation alone.
+ *
+ * The unit of deletion is the TURN, not the row, and that is deliberate:
+ *
+ *  - A turn's assistant rows are meaningless without the user message that
+ *    asked for them; keeping them would leave the model a reply to nothing.
+ *  - Deleting `[user .. next visible user)` also keeps the surviving history
+ *    well-formed. The row before the range is an assistant row (the previous
+ *    turn's last one) and the row after it is a visible user row, so the
+ *    remaining sequence still alternates. Deleting ONLY the user row would
+ *    leave two consecutive user turns, which Anthropic's
+ *    `mergeConsecutiveSameRole` silently folds into one message — the model
+ *    would read two separate asks as a single turn.
+ *
+ * `deleteMessagesAfter` cannot express this: it is a REWIND (everything from a
+ * boundary to the end). Here the tail must survive, so the range is resolved
+ * to concrete row ids and deleted by primary key.
+ *
+ * Refuses while a turn is in flight: the streaming assistant row IS the tail,
+ * and removing rows underneath it leaves the collector writing into a
+ * transcript that no longer contains its anchor.
+ */
+internal suspend fun ChatViewModel.deleteUserTurn(messageId: String) {
+    if (_isStreaming.value) return
+    val messages = _messages.value
+    val index = messages.indexOfFirst { it.id == messageId }
+    if (index < 0) return
+    val target = messages[index]
+    // Queued bubbles are not persisted rows — they are withdrawn, not deleted.
+    if (target.role != "user" || target.isQueued) return
+
+    val sid = realSessionId.takeIf { it.isNotEmpty() } ?: sessionId
+
+    // UI-side range: the target, then every row up to (but excluding) the next
+    // VISIBLE user turn. Synthetic rows (resume()'s <system-reminder>, XML-only
+    // attachment inventories, tool_result rows) do not start a turn, so the
+    // shared predicate — the same one the retry/edit cutoffs use — decides.
+    //
+    // The DB walk below is the AUTHORITY for what leaves the transcript: a UI
+    // message can be filtered out of the rendered list (bridge rows) while its
+    // row still exists on disk, so the two ranges are computed independently
+    // and the removal from `_messages` is keyed on the DB ids. That keeps the
+    // list and the table describing the same conversation.
+    //
+    // [D-01/AS-03] Ownership token for the whole operation. The entry check
+    // above only decided whether the menu could open; it does not freeze the
+    // window, and the three suspends below are long enough for a send / retry /
+    // resume / compact to start. The token is the transcript's own bubble-id
+    // sequence — written by the same assignment that publishes a change, so it
+    // cannot drift from what is actually on screen the way a hand-maintained
+    // counter can.
+    val idsAtEntry = messages.map { it.id }
+    val dbMessages = chatRepository.loadMessages(sid)
+    // Nothing destructive has happened yet: if the transcript moved while the
+    // range was being read, the whole operation aborts and the rows the user
+    // asked to delete stay put. The alternative — continuing with the pre-send
+    // snapshot — is what made a new user bubble disappear from the screen while
+    // its row survived in the database.
+    if (planDeleteRead(idsAtEntry, _messages.value.map { it.id }) == DeleteReadVerdict.ABORT_STALE_READ) {
+        AppLogger.warning(
+            ChatViewModel.TAG_STREAM,
+            "deleteUserTurn: transcript changed during the range read (message=$messageId) — nothing deleted",
+        )
+        return
+    }
+    val doomedIds = userTurnRowIds(
+        rows = dbMessages.map {
+            TurnRow(id = it.id, sortOrder = it.sortOrder, role = it.role, partsJson = it.partsJson)
+        },
+        targetId = messageId,
+        isVisibleUserRow = { it.role == "user" && userPartsJsonHasVisibleContent(it.partsJson) },
+    )
+    // Fail-closed: null means the row the user acted on would not be in the
+    // deleted set, i.e. the two walks disagree about what this turn is. Do
+    // nothing rather than delete a set that does not contain what the user chose.
+    if (doomedIds == null) {
+        AppLogger.warning(
+            ChatViewModel.TAG_STREAM,
+            "deleteUserTurn: UI/DB range disagreement (message=$messageId) — nothing deleted",
+        )
+        return
+    }
+    val doomed = doomedIds.toSet()
+    val rowsBeforeDelete = dbMessages.map {
+        TurnRow(id = it.id, sortOrder = it.sortOrder, role = it.role, partsJson = it.partsJson)
+    }
+    // [gpt62-chat-state S2] ONE identity mapping for every consumer below.
+    // A restored bubble answers with `sourceDbIds`; a LIVE bubble answers with
+    // the row ids its inserts actually returned (`liveRowIdsByBubble`), which
+    // is the half that used to be missing — without it a delete issued before
+    // the session reloaded matched nothing for the running turn's bubble.
+    val liveRows = liveRowIdsSnapshot()
+    // Did the deletion reach the tail? Asked of the DB's ordered rows and the
+    // deleted set — not of "did the UI list's last id change". The UI list can
+    // hold bubbles with no row (queued prompts) and can be missing rows with
+    // no visible content, so the two disagree exactly when it matters. Resume
+    // and the fallback-continue chip are TAIL affordances: they describe the
+    // last persisted turn, so the question is whether that turn left.
+    val touchedTail = tailRowIsDeleted(rowsBeforeDelete, doomed)
+
+    // [D-03/AS-02] A compact summary whose folded range contains a deleted row
+    // is now describing content the user removed. The anchor-liveness check in
+    // `dropCompactMarkerIfRewound` answers NO here by construction: the anchor
+    // is a LATER row that survives the delete. This is the separate question.
+    val markerCoversDeleted = compactMarkerCoversDeletedRows(
+        lastCompactedMessageId = _cachedLatestMarker?.lastCompactedMessageId,
+        firstKeptMessageId = _cachedLatestMarker?.firstKeptMessageId,
+        rowsBeforeDelete = rowsBeforeDelete,
+        doomedIds = doomed,
+    )
+
+    chatRepository.deleteMessageRows(doomedIds)
+    if (_editingMessageId.value == messageId) cancelEdit()
+    revokeMemoryWritesInDeletedMessages(messages.filter { msg ->
+        msg.effectiveSourceDbIds(liveRows).any { it in doomed }
+    })
+
+    // [D-01/AS-03] Publish against the transcript that exists NOW.
+    //
+    // The rows are already gone from the database — that part is final and must
+    // be reflected. What must NOT happen is assigning the pre-suspend snapshot:
+    // a send / retry / resume / compact that started during the window appended
+    // its bubbles to `_messages` after the snapshot was taken, so an assignment
+    // erased them from the screen while their rows stayed on disk (and the
+    // request they belong to kept running). A transform of the current list
+    // removes exactly what left and keeps everything else.
+    val currentMessages = _messages.value
+    val droppedBubbleIds = bubbleIdsToDrop(
+        bubbles = currentMessages.map { it.id to it.effectiveSourceDbIds(liveRows) },
+        doomed = doomed,
+    )
+    val published =
+        if (droppedBubbleIds.isEmpty()) currentMessages
+        else currentMessages.filterNot { it.id in droppedBubbleIds }
+    // Did anything appear that was not in the pre-delete list? That is a new
+    // turn (or a compact divider) — it owns the tail affordances and the badge
+    // from here, so this delete must not clear them out from under it.
+    val newTurnStarted = newBubblesAppeared(idsAtEntry, currentMessages.map { it.id })
+    _messages.value = published
+    if (_streamingById.value.isNotEmpty()) {
+        val keptIds = published.mapTo(mutableSetOf()) { it.id }
+        retainStreamFlushStates(keptIds)
+        _streamingById.value = _streamingById.value.filterKeys { it in keptIds }
+    }
+
+    // Rebuild history from disk — the same contract every other transcript
+    // rewrite keeps, so `agentHistory` never describes rows that are gone.
+    // [D-01/AS-03] …but a turn that started during the window has entries with
+    // no `dbMessageId` yet (its rows are not written), and the historical
+    // unconditional clear dropped the context of a request the user had already
+    // sent. Persisted rows come from the DB; the in-flight turn is re-appended
+    // after them, which is where it was.
+    val historyBeforeRebuild = agentHistory.toList()
+    agentHistory.clear()
+    toolLoopDetector.reset()
+    ToolLoopScope.onUserTurn(sid)
+    val remaining = chatRepository.loadMessages(sid)
+    val fromDb = remaining.map { it.toLLMMessage() }
+    agentHistory.addAll(
+        rebuildHistoryPreservingInFlight(historyBeforeRebuild, fromDb) { it.dbMessageId },
+    )
+    // Same rewind contract as retry/edit: a marker anchored in the deleted
+    // range must not survive, and the context-pressure reading belonged to the
+    // pre-delete transcript.
+    dropCompactMarkerIfRewound(sid)
+    // [D-03/AS-02] …and the anchor check above CANNOT see this case: the anchor
+    // is a later row that survives, so `compactMarkerIsOrphaned` answers "not
+    // orphaned" while the summary still folds a row the user just deleted. The
+    // next send would re-inject that summary as live context.
+    if (markerCoversDeleted) dropCompactMarkerAfterDelete(sid)
+    resetContextPressureState()
+    // [D-01/AS-03] These three describe the LAST turn. Clearing them is correct
+    // only when the turn that left was that last turn AND no new turn claimed
+    // the tail while this delete was suspended — otherwise the delete would
+    // wipe the banner/flag of a run the user has just started, which is the
+    // "hanging return clobbers the new send" half of the defect.
+    if (touchedTail && !newTurnStarted) {
+        _canResume.value = false
+        _fallbackContinue.value = _fallbackContinue.value.clear()
+        _error.value = null
+    }
+    // [gpt62-chat-state S2/S3] The deleted bubbles no longer own any row, and
+    // the transcript changed: drop their live identity and invalidate any badge
+    // derivation that read the tail before this point.
+    //
+    // Keyed on `droppedBubbleIds` (computed from the CURRENT list), not on the
+    // pre-delete snapshot: a bubble whose rows were re-persisted during the
+    // window must keep its identity, and a bubble that only exists now was
+    // never part of the delete.
+    forgetLiveRows(droppedBubbleIds)
+    // Publish from the authoritative flag instead of waiting for a change
+    // event. `canResume.collect` only fires on a VALUE change, so deleting the
+    // tail of an already-resumable session (`false → false` when a reconcile
+    // had re-added PAUSED) emitted nothing and the stale badge stood. The
+    // helper also bumps the revision under the same lock as the write.
+    com.rikkaminis.app.service.SessionBadgeStore.publishPausedFromCanResume(
+        activeSessionId,
+        _canResume.value,
+    )
+    AppLogger.info(
+        ChatViewModel.TAG_STREAM,
+        "🗑️ deleteUserTurn message=$messageId rows=${doomedIds.size} remaining=${remaining.size}",
+    )
+}
+
 internal suspend fun ChatViewModel.injectQueuedPromptsAsNewTurn(
     finishedAssistantId: String,
     finishedAccumulatedText: String,
@@ -673,7 +881,7 @@ internal fun ChatViewModel.resumeQueueAfterCancel() {
                                     // we're in the finally block of the agent loop and
                                     // the stream has already flushed its last delta.
                                     publishOverlayReplyExcerpt(activeSessionId)
-                                    SessionActivityTracker.setInactive(activeSessionId)
+                                    SessionActivityTracker.setInactive(activeSessionId, _canResume.value)
                                 }
                             }
                             SessionConcurrencyManager.releaseSlot(activeSessionId)

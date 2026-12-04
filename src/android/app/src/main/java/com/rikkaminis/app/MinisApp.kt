@@ -89,6 +89,56 @@ class MinisApp : Application(), ImageLoaderFactory {
     val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
+     * [memory-maintenance-batch-1203] Last time a maintenance cycle was
+     * started. The foreground hook fires on every resume (including config
+     * changes), so a cycle is started at most once per [MAINTENANCE_MIN_GAP_MS];
+     * the loop's own policy then decides whether it actually does anything.
+     */
+    @Volatile private var lastMaintenanceStartMs = 0L
+
+    private companion object {
+        /**
+         * Minimum gap between maintenance starts. Five minutes is long enough
+         * that a user flipping between apps cannot start a cycle per resume,
+         * and short enough that a foreground session of any length gets one.
+         * The trigger policy — not this gap — decides whether work exists.
+         */
+        const val MAINTENANCE_MIN_GAP_MS = 5L * 60L * 1000L
+    }
+
+    /**
+     * Start one automatic maintenance cycle if the loop could plausibly have
+     * work. Cheap checks only (a prefs read plus a clock comparison) — the
+     * expensive observation happens inside the cycle, on the IO scope, and the
+     * cycle itself is idempotent and serialized by its own lock.
+     */
+    fun runMemoryMaintenanceIfDue() {
+        val now = System.currentTimeMillis()
+        if (now - lastMaintenanceStartMs < MAINTENANCE_MIN_GAP_MS) return
+        lastMaintenanceStartMs = now
+        applicationScope.launch {
+            try {
+                val memoryDir = java.io.File(filesDir, "minis-global/memory")
+                val runner = com.rikkaminis.app.workspace.MemoryMaintenanceHost.runner(
+                    context = this@MinisApp,
+                    memoryDir = memoryDir,
+                    providerRepository = providerRepository,
+                    chatDao = chatRepository.dao,
+                )
+                com.rikkaminis.app.workspace.MemoryMaintenanceHost.syncConfig(runner)
+                runner.runOnce()
+            } catch (t: Throwable) {
+                // A maintenance failure must never surface as an app crash: the
+                // loop records its own state, and this is the last-resort net.
+                com.rikkaminis.app.logging.AppLogger.warning(
+                    "MemoryMaintenance",
+                    "cycle failed: ${t.message}",
+                )
+            }
+        }
+    }
+
+    /**
      * [T-android-downgrade-compat] Outcome of the pre-Room database check in
      * [onCreate]. Probed here and read in MainActivity so the UI can tell a
      * recoverable "your data is newer than this build" state apart from a
@@ -619,6 +669,13 @@ class MinisApp : Application(), ImageLoaderFactory {
         providerRepository = ProviderRepository(this)
         envVarRepository = EnvVarRepository(this)
         memoryRepository = MemoryRepository(java.io.File(filesDir, "minis-global/memory"))
+        // [memory-maintenance-batch-1203] Every daily-log write starts the
+        // loop's wait clock (the cheapest possible registration: it only stamps
+        // "there is pending work since T"). The model call — if any — happens
+        // later, on the maintenance loop's own schedule, never inline here.
+        memoryRepository.onDailyLogWritten = {
+            com.rikkaminis.app.workspace.MemoryMaintenanceHost.noteDailyLogWritten()
+        }
 
         webAppShortcutRepository = WebAppShortcutRepository(database.webAppShortcutDao())
 
@@ -936,6 +993,14 @@ class MinisApp : Application(), ImageLoaderFactory {
                 // the pruned map. badgeReconcileInput also applies the
                 // "active ⇒ never paused" rule to the streaming set (empty at
                 // cold start, but shared with the foreground path).
+                //
+                // [gpt62-chat-state S3] Snapshot the transcript/run revision
+                // BEFORE the suspending query. `interruptedSessionIds()` reads
+                // the whole history; a run that FINISHES inside that window
+                // leaves the answer stale, and writing it re-adds PAUSED to a
+                // session that has just completed (the reported symptom). The
+                // apply step refuses when the revision moved.
+                val revisionAtRead = com.rikkaminis.app.service.SessionBadgeRevision.current()
                 val interrupted = badgeReconcileInput(
                     chatRepository.interruptedSessionIds(),
                     SessionActivityTracker.activeSessions.value,
@@ -946,7 +1011,8 @@ class MinisApp : Application(), ImageLoaderFactory {
                         "cold-start badge reconcile skipped: interrupted-tail query failed",
                     )
                 } else {
-                    com.rikkaminis.app.service.SessionBadgeStore.reconcileInterruptedSessions(interrupted)
+                    com.rikkaminis.app.service.SessionBadgeStore
+                        .reconcileInterruptedSessionsIfCurrent(interrupted, revisionAtRead)
                 }
             }.onFailure {
                 android.util.Log.w("MinisApp", "cold-start badge reconcile failed: ${it.message}")
@@ -1135,6 +1201,14 @@ class MinisApp : Application(), ImageLoaderFactory {
                         runCatching {
                             // [fix/meta1028-d1 F-03] Same contract as the
                             // cold-start path: null = unknown, keep the badges.
+                            //
+                            // [gpt62-chat-state S3] Same revision guard too —
+                            // this is the SECOND trigger the defect reached, and
+                            // fixing only the cold-start one would leave the
+                            // reported symptom reproducible every time the user
+                            // returns to the app mid-completion.
+                            val revisionAtRead =
+                                com.rikkaminis.app.service.SessionBadgeRevision.current()
                             val interrupted = badgeReconcileInput(
                                 chatRepository.interruptedSessionIds(),
                                 SessionActivityTracker.activeSessions.value,
@@ -1145,7 +1219,8 @@ class MinisApp : Application(), ImageLoaderFactory {
                                     "foreground badge reconcile skipped: interrupted-tail query failed",
                                 )
                             } else {
-                                com.rikkaminis.app.service.SessionBadgeStore.reconcileInterruptedSessions(interrupted)
+                                com.rikkaminis.app.service.SessionBadgeStore
+                                    .reconcileInterruptedSessionsIfCurrent(interrupted, revisionAtRead)
                             }
                         }.onFailure {
                             android.util.Log.w("MinisApp", "foreground badge reconcile failed: ${it.message}")
@@ -1154,6 +1229,14 @@ class MinisApp : Application(), ImageLoaderFactory {
                 }
             }
             override fun onActivityResumed(activity: Activity) {
+                // [memory-maintenance-batch-1203] Reliable execution
+                // opportunity: every return to the app. The loop's own trigger
+                // policy decides whether anything is due (thresholds, wait
+                // window, backoff, budget), and this call is a cheap no-op when
+                // nothing is. Deliberately NOT a scheduler: the task contract
+                // allows "run at an existing reliable opportunity" and forbids
+                // claiming cold-background precision this batch cannot verify.
+                runMemoryMaintenanceIfDue()
                 // T-android-crash-freq-share: if checkAtLaunch flagged a
                 // recent burst, show the share-logs dialog on the first
                 // Activity that resumes. One-shot — clears the pending
