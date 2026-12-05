@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -922,15 +921,6 @@ private fun StorageOverviewRow(
             Spacer(Modifier.width(12.dp))
             Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
             Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            if (onClick != null) {
-                Spacer(Modifier.width(4.dp))
-                Icon(
-                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                    modifier = Modifier.size(20.dp),
-                )
-            }
         }
         if (showDivider) {
             val divider = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
@@ -976,10 +966,10 @@ private fun StorageInventorySection(context: Context, inventory: StorageInventor
             if (reading.domain == StorageDomain.CONTAINER) {
                 inventory.l2sBacking?.let { l2s ->
                     StorageOverviewRow(
-                        // Child row: the bytes are already inside the container
-                        // row above, so it is indented and never added again.
+                        // Child reading: already counted in the container above.
+                        // Keep the label aligned with the other overview rows.
                         color = MaterialTheme.colorScheme.outline,
-                        label = "  " + stringResource(
+                        label = stringResource(
                             R.string.storage_inventory_l2s,
                             if (inventory.l2sNeedsReview()) {
                                 stringResource(R.string.storage_inventory_l2s_review)

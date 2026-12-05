@@ -973,24 +973,11 @@ internal suspend fun ChatViewModel.executeMemoryRollupTool(): ToolExecutionResul
     // (below): a session with /memory off must not let a rollup call write
     // MEMORY-ROLLUP.md. Covers both dispatch sites (main loop + sub-agent
     // loop) — they share this single wrapper.
-    // The loop's wiring needs the app singletons (provider repository, state
-    // file location). A ViewModel built without them (tests, previews) simply
-    // passes null and the executor keeps the legacy path — never a silent
-    // second writer, just the pre-existing behaviour.
-    val app = context.applicationContext as? com.rikkaminis.app.MinisApp
-    val maintenance: (suspend () -> com.rikkaminis.app.workspace.MemoryMaintenanceRunner.Outcome)? =
-        app?.let {
-            {
-                val runner = com.rikkaminis.app.workspace.MemoryMaintenanceHost.runner(
-                    context = it,
-                    memoryDir = repo.memoryDirectory(),
-                    providerRepository = it.providerRepository,
-                    chatDao = chatRepository.dao,
-                )
-                com.rikkaminis.app.workspace.MemoryMaintenanceHost.syncConfig(runner)
-                runner.runManual()
-            }
-        }
+    // Always supply the shared owner, even without app wiring: fail closed rather
+    // than falling through to the legacy writer. The executor checks memory-off FIRST.
+    val maintenance: suspend () -> com.rikkaminis.app.workspace.MemoryMaintenanceRunner.Outcome = {
+        com.rikkaminis.app.workspace.MemoryMaintenanceHost.runManual()
+    }
     return com.rikkaminis.app.ui.chat.executeMemoryRollupTool(
         repo,
         _memoryEnabled.value,
@@ -1391,6 +1378,14 @@ internal fun ChatViewModel.envVarsSnapshot(): Map<String, String> =
     }
 
 internal fun ChatViewModel.buildSystemPrompt(): String? {
+    // [memory-hot-path-1205] Cold-start attribution. The frozen prompt lives in
+    // process memory, so the FIRST build after a process restart is the one the
+    // user feels (~1.2 s on this device); every later turn hits the cache. One
+    // line per build names where that time went, so the next investigation does
+    // not have to guess. Cheap: a few nanoTime reads, no I/O.
+    val buildClock = System.nanoTime()
+    val buildMarks = ArrayList<Pair<String, Long>>(10)
+    fun markBuild(label: String) { buildMarks.add(label to (System.nanoTime() - buildClock) / 1_000_000) }
     // Cache-friendly layout: keep `base` byte-stable by stripping out anything
     // that varies per request, then append a "Runtime context" suffix at the
     // very end with all the dynamic bits (date, timezone, locale, configured
@@ -1572,7 +1567,7 @@ CLI tools at /usr/local/bin with the `android-` prefix give you access to Androi
 - android-shizuku-cli — invoke privileged Android system APIs (package management, settings, system commands) via Shizuku when granted. Curated subcommands return structured JSON; for anything not covered, fall back to `android-shizuku-cli exec <any shell command>` which runs the command via `sh -c` with Shizuku privilege (same surface as `adb shell`). Run with no args (or --help) for the subcommand list.
 - android-a11y-cli — drive system UI (read screen, tap, type, swipe, scroll) via the Android AccessibilityService when enabled. Run with no args (or --help) for the subcommand list.
 - minis-open <url-or-path>: Opens a resource inside Minis without leaving the chat. Accepts http/https URLs (→ built-in WebKit preview) and chat-resource file paths under /var/minis/** (→ built-in file preview, routed by extension: images to the image viewer, .md to markdown preview, .html to HTML preview, .pdf/office docs to QuickLook, audio/video to the media player, else share sheet). Examples: minis-open https://example.com, minis-open /var/minis/workspace/report.md, minis-open /var/minis/attachments/chart.png. Prefer this over android-open for anything that can be previewed in-app so the user doesn't lose conversation context. Use android-open for non-web schemes (tel:, mailto:, geo:, intent:, etc.) or when the user explicitly wants the system handler.
-- minis-sessions-cli: Manage chat sessions. `list` recent or by date range, `search --keywords` cross-session, `messages --id` to read, `send` to create/continue a session, `retry` to re-run, `status` to check, `open` to navigate the app UI. Run --help for full options.
+${SessionHistoryPrompt.BULLET}
 - minis-fastio: File-intensive primitives executed by the app process directly on the real filesystem, bypassing the sandbox's per-syscall translation tax (~100-200µs/op → ~1µs/op). Every call costs a FIXED ~40 ms round trip, so on a handful of entries the guest's own tools are faster — reach for these primitives when the tree is large (thousands of entries; typical in this sandbox: work/, probe/, build output, git clones — /var/minis/shared/work holds ~137k entries). Measured on this device (22k-entry tree, f2fs): rm -rf 6.0s → rm -r 0.84s, cp -a 23.0s → cp -r 3.2s. The win is rm/cp/tar/du/find — for CONTENT search use rg instead (see grep below): `minis-fastio du <path>...` (read-only file/dir counts + apparent bytes of file entries per tree, directories counted but contributing no bytes — same byte accounting as the guest's PATH `du -sb` — prefer it over `du -sb` / `find | wc -l` / `find | xargs stat`); `minis-fastio find <path> [-name GLOB] [-type f|d|l] [-limit N]` (read-only walk, compact JSON; totals cover the WHOLE tree even when the listing is capped at --limit, default 500 — prefer it over `find <path> -type f | wc -l` and over any `find` that stats every entry, which pays the tax once per entry; a bare `find | wc -l` does no stat and is already cheap); `minis-fastio grep <pattern> <path>... [-i] [-limit N]` (line search with java.util.regex — NOT PCRE/ripgrep; skips symlinks, binary files and files over 8 MiB and reports those skip counts. AVOID it: measured 3x SLOWER than `grep -r` on the same tree — the bottleneck is content IO, not syscall translation, and it JSON-serialises every hit. Content search belongs to `rg`, installed at /usr/bin/rg, 3.3x faster than `grep -r`); `minis-fastio cp [-r] <src> <dst>` and `minis-fastio mv <src> <dst>` (copy / rename real files — cp -r measured 7.3x faster than `cp -a` on a 22k-entry tree: 23.0s → 3.2s; mv is a single host rename; both refuse to overwrite an existing target unless --force, treat an existing directory dst as "copy into it"; no permission prompt — their reachable set is the app's own sandbox, same as the guest shell); `minis-fastio tar -cf <a.tar> <path>...` (pack a TREE into one POSIX ustar archive, `-czf` for gzip — use it instead of `tar -cf` over many files, and to hand one artifact to another step instead of copying a tree) and `minis-fastio tar -xf <a.tar> [-C dir]` (`-xzf` for gzip; the destination is tar-slip guarded — an entry that is absolute, that climbs out with `..`, or that would write through a symlink is refused and NOTHING is written, so a hostile archive cannot escape the destination); `minis-fastio rm [-r] <path>...` (recursive delete — use it INSTEAD of `rm -rf` whenever the target may hold thousands of entries: measured 7x faster, 6.0s → 0.84s on a 22k-entry tree; no permission prompt — same sandbox-only reachable set as the guest shell's own rm). Paths are guest paths (/tmp, /var/minis/workspace, /var/minis/mounts/<name>) and are translated to the real host paths before use; nothing outside the app sandbox is reachable. PRoot faked hard links (a guest `ln`) are refused by rm/cp/tar and by an overwrite onto one, because the reference count lives in the backing file's name and only PRoot updates it — run those in the shell instead. Run --help for the full contract.
 - minis-model-use: Invoke other LLM models pre-configured by the user. Use `minis-model-use list` to see them (includes each model's modality capabilities like image_output, audio_output, etc.), `minis-model-use search <query>` to filter by name/provider. `minis-model-use run --model <id_or_name>` sends an OpenAI-compatible messages request; pass input via --input <json_file> or a positional prompt argument (run --model <id> 'your prompt' — stdin is NOT read, the native_offload protocol has no stdin channel), output goes to stdout or --output <path>. The OpenAI shape is the PRIMARY input for every model and modality; standard params are auto-converted to the underlying provider, so do not hand-write provider-native bodies as the primary input. For provider-specific extras the standard schema doesn't model (web-search plugins, image-to-image fields, TTS/video or other custom endpoints), escape hatches exist for OpenAI-compatible providers (they error or are ignored on Anthropic/Gemini models): `extra_body` (object merged verbatim into the request body), a custom `endpoint` path, and a top-level `passthrough` envelope for fully verbatim requests with RAW (unparsed) responses. Results may carry `warnings` (fields that were ignored/downgraded and why) and `applied_extras` (which extras actually took effect) — read them to self-correct. Run --help for the full contract before using these. Models may support multimodal output (image generation, TTS/audio, video) — check the modalities field in list output. For image_output models, pass generation params in the input JSON: top-level `n`/`size`/`quality`/`prompt` (OpenAI /images/generations style) or `generation_config.{aspect_ratio,image_size,number_of_images,person_generation}` (Gemini). Run with --help for full usage.
 - minis-config: Read or change Minis settings programmatically. Run `minis-config --help` for subcommands and `minis-config topic-help <topic>` for details on a specific area. For array-valued fields (e.g. `models`, `groups`, `envvars`, `defaults.agentLoopEntries`) the `get` subcommand accepts `--filter <keywords>` (whitespace-AND, case-insensitive substring match against each element's JSON) and `--page <N> --page-size <N>` (default 20, max 100) — use these instead of dumping the full list when you only need a subset, and check the response's `pagination` / `agent_hint` fields for the next-page command. Writes are subject to the current permission and risk checks; auto-approve skips confirmation only when the setting and that specific change allow it. A successful write returns its result to the agent. There is no in-app configuration-change history or revert list, so review the result in chat and use the relevant Settings screen to make further changes. If the call returns `permission_denied`, the user has disabled minis-config in [Settings → Permissions](minis://settings/permissions); relay that message and don't retry. You CAN add new providers and write their `apiKey` (literal string OR a `${'$'}${'$'}ENV_VAR` reference to copy from an env var at write time), but `get` never echoes API keys / OAuth tokens / env var values back — those reads return `permission_denied` by design. OAuth tokens and env var values are not settable via this tool; for an env var, point the user at [Set ENV_NAME](minis://settings/environments?create_key=ENV_NAME&create_value=) so they enter the value themselves.
@@ -1602,6 +1597,7 @@ Environment variables:
     // very next user turn", which the session-level freeze had already
     // invalidated.
     skillRepository?.reloadFromDisk()
+    markBuild("skills")
     val skillFragment = skillRepository?.skillPromptFragment(activeSessionId)
     // [rework/spawn-agent-as-real-session 2026-11-17] There is exactly ONE
     // sub-agent shape now: a real chat session. `spawn_agent` is the
@@ -1632,11 +1628,13 @@ Sub-agent routing: sub-agent dispatch is currently DISABLED (runtime.subagentEna
     // enabled-MCP disclosure, injected right after the skills fragment.
     mcpRepository?.reloadFromDisk()
     val mcpFragment = mcpRepository?.mcpPromptFragment(activeSessionId)
+    markBuild("mcp")
     // Bundled platform integrations (semantic-memory / github-ops /
     // cloudflare-fullright-ops) with their current capability tier. Injected
     // right after the skills fragment so the model knows what it can do with
     // each platform before it tries anything.
     val integrationFragment = buildIntegrationStatus()
+    markBuild("integration")
     // [T-memory-toggle-gates-injection-and-tools-android] Skip loading
     // GLOBAL.md + recent daily logs entirely when the user has turned
     // memory off for this session. Cheaper (no disk read) and — more
@@ -1646,23 +1644,27 @@ Sub-agent routing: sub-agent dispatch is currently DISABLED (runtime.subagentEna
     // tool surface and SOUL.md is part of identity, both orthogonal
     // to the memory feature.
     val globalMemoryFragment = if (memoryOn) memoryRepository?.loadGlobalMemoryFragment() else null
+    markBuild("global")
     val dailyMemoryFragment = if (memoryOn) memoryRepository?.loadRecentDailyMemoryFragment() else null
+    markBuild("daily")
     // [T6-rollup] Daily log size hint + MEMORY-ROLLUP.md injection.
     // When the largest daily log is large, suggest the agent run
     // memory_rollup to distill stable rules. MEMORY-ROLLUP.md (if it
     // exists) is injected as a compact alternative to raw logs.
-    // [fix/send-prompt-bloat] Injection now goes through
-    // MemoryRepository.loadRollupFragment() (tail-preferring byte cap)
-    // instead of a verbatim readText() — the rollup grows monotonically
-    // and previously inflated the send/retry prompt prefix unboundedly.
+    // Whole-entry read-only projection; its separator + explanation are already
+    // included in the current byte cap. Never add an unbudgeted wrapper below.
     // [debt-1026 B5] ONE snapshot for both values. `dailyLogSizeSummary()` and
     // `largestDailyLogBytes()` each re-walked `dailyLogSizes()` — which reads
     // MEMORY-ROLLUP.md plus every candidate daily log in full — so each
     // system-prompt build paid that walk twice.
     val rollupMetrics = if (memoryOn) memoryRepository?.dailyLogRollupMetrics() else null
+    markBuild("rollupMetrics")
     val rollupSizeHint = rollupMetrics?.summary
     val rollupBytes = rollupMetrics?.largestBytes ?: 0L
     val rollupFragment = if (memoryOn) memoryRepository?.loadRollupFragment() else null
+    markBuild("rollupFragment")
+    val markText = buildMarks.map { it.first + ":" + it.second }.joinToString(" ")
+    AppLogger.info("SystemPromptBuild", "cold-build marks(ms)=$markText")
 
     return buildString {
         append(base)
@@ -1692,7 +1694,6 @@ Sub-agent routing: sub-agent dispatch is currently DISABLED (runtime.subagentEna
         // fragment (moved below, after Runtime context), which changes
         // on EVERY memory_write.
         if (rollupFragment != null) {
-            append("\n\nMemory rollup (MEMORY-ROLLUP.md — stable rules distilled from daily logs):\n")
             append(rollupFragment)
         }
         // Runtime context: deterministic ordering (date → tz → lang →
